@@ -1,0 +1,38 @@
+{
+  "name": "@sorobanagents/agentvault",
+  "version": "1.0.0",
+  "description": "Self-Replenishing Autonomous Treasury, Profit Sweep & Keeper Revenue Recycling Protocol for AI Agents on Soroban",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "agentvault": "./dist/cli/agentvault-cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/cli/agentvault-cli.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SorobanAgents/agentvault.git"
+  },
+  "keywords": [
+    "stellar",
+    "soroban",
+    "ai-agents",
+    "treasury",
+    "vault",
+    "keeper",
+    "self-replenishing",
+    "allowance",
+    "economic-custody"
+  ],
+  "author": "SorobanAgents <sparkysolutions10@gmail.com>",
+  "license": "MIT",
+  "dependencies": {
+    "@stellar/stellar-sdk": "^13.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}
