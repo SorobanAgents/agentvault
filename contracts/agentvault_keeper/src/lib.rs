@@ -1,7 +1,25 @@
 #![no_std]
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, Env, String,
+    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, Env,
+    String,
 };
+
+#[cfg(test)]
+mod test;
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum VaultError {
+    AlreadyInitialized = 1,
+    NotInitialized = 2,
+    InvalidConfig = 3,
+    InvalidAmount = 4,
+    VaultNotFound = 5,
+    VaultDeactivated = 6,
+    BelowRebalanceThreshold = 7,
+    UnauthorizedAdmin = 8,
+}
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -18,13 +36,24 @@ pub struct AgentVaultStats {
 #[contracttype]
 pub enum DataKey {
     Admin,
-    Treasury,
-    KeeperFeeBps,          // e.g. 50 = 0.5%
-    ReserveBps,            // e.g. 2000 = 20%
-    MinRebalanceThreshold, // e.g. 1_000_000 (0.1 XLM/USDC in stroops)
+    Token,
+    ColdReserveVault,
+    KeeperFeeBps,
+    ReserveBps,
+    MinRebalanceThreshold,
     Vault(Address),
     TotalManagedRevenue,
     TotalKeeperFeesDistributed,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VaultRebalanceEvent {
+    pub agent: Address,
+    pub keeper: Address,
+    pub operational_allowance: i128,
+    pub cold_reserve: i128,
+    pub keeper_fee: i128,
 }
 
 #[contract]
@@ -35,55 +64,87 @@ impl AgentVaultKeeperContract {
     pub fn initialize(
         env: Env,
         admin: Address,
-        treasury: Address,
+        token: Address,
+        cold_reserve_vault: Address,
         keeper_fee_bps: u32,
         reserve_bps: u32,
         min_rebalance_threshold: i128,
-    ) {
+    ) -> Result<(), VaultError> {
         if env.storage().instance().has(&DataKey::Admin) {
-            panic!("Already initialized");
+            return Err(VaultError::AlreadyInitialized);
         }
-        if reserve_bps + keeper_fee_bps >= 10000 {
-            panic!("Invalid reserve and fee config");
+        if reserve_bps + keeper_fee_bps >= 10_000 {
+            return Err(VaultError::InvalidConfig);
         }
+        admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
-        env.storage().instance().set(&DataKey::Treasury, &treasury);
-        env.storage().instance().set(&DataKey::KeeperFeeBps, &keeper_fee_bps);
+        env.storage().instance().set(&DataKey::Token, &token);
+        env.storage()
+            .instance()
+            .set(&DataKey::ColdReserveVault, &cold_reserve_vault);
+        env.storage()
+            .instance()
+            .set(&DataKey::KeeperFeeBps, &keeper_fee_bps);
         env.storage().instance().set(&DataKey::ReserveBps, &reserve_bps);
-        env.storage().instance().set(&DataKey::MinRebalanceThreshold, &min_rebalance_threshold);
-        env.storage().instance().set(&DataKey::TotalManagedRevenue, &0i128);
-        env.storage().instance().set(&DataKey::TotalKeeperFeesDistributed, &0i128);
+        env.storage()
+            .instance()
+            .set(&DataKey::MinRebalanceThreshold, &min_rebalance_threshold);
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalManagedRevenue, &0i128);
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalKeeperFeesDistributed, &0i128);
+        Ok(())
     }
 
-    /// Deposit earned task/query revenue for a designated agent
+    /// Deposits real SAC revenue from a payer into custody for the specified agent.
     pub fn deposit_revenue(
         env: Env,
+        payer: Address,
         agent: Address,
         amount: i128,
-        source_memo: String,
-    ) -> AgentVaultStats {
+        _source_memo: String,
+    ) -> Result<AgentVaultStats, VaultError> {
+        payer.require_auth();
         if amount <= 0 {
-            panic!("Deposit amount must be positive");
+            return Err(VaultError::InvalidAmount);
         }
+        let token_addr: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Token)
+            .ok_or(VaultError::NotInitialized)?;
 
-        let key = DataKey::Vault(agent.clone());
-        let mut stats = env.storage().instance().get(&key).unwrap_or(AgentVaultStats {
-            agent: agent.clone(),
-            pending_revenue: 0,
-            total_lifetime_revenue: 0,
-            total_swept_allowance: 0,
-            total_cold_reserve: 0,
-            last_rebalance_timestamp: env.ledger().timestamp(),
-            is_active: true,
-        });
+        let mut stats = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Vault(agent.clone()))
+            .unwrap_or(AgentVaultStats {
+                agent: agent.clone(),
+                pending_revenue: 0,
+                total_lifetime_revenue: 0,
+                total_swept_allowance: 0,
+                total_cold_reserve: 0,
+                last_rebalance_timestamp: env.ledger().timestamp(),
+                is_active: true,
+            });
 
         if !stats.is_active {
-            panic!("Agent vault is deactivated");
+            return Err(VaultError::VaultDeactivated);
         }
+
+        token::Client::new(&env, &token_addr).transfer(
+            &payer,
+            &env.current_contract_address(),
+            &amount,
+        );
 
         stats.pending_revenue += amount;
         stats.total_lifetime_revenue += amount;
-        env.storage().instance().set(&key, &stats);
+        env.storage()
+            .persistent()
+            .set(&DataKey::Vault(agent), &stats);
 
         let total_managed: i128 = env
             .storage()
@@ -94,30 +155,36 @@ impl AgentVaultKeeperContract {
             .instance()
             .set(&DataKey::TotalManagedRevenue, &(total_managed + amount));
 
-        env.events().publish(
-            (symbol_short!("deposit"), agent),
-            (amount, source_memo, stats.pending_revenue),
-        );
-
-        stats
+        Ok(stats)
     }
 
-    /// Permissionless keeper trigger: Sweeps pending revenue into operational allowance & cold reserve
+    /// Permissionless keeper trigger: atomically executes 3-way SAC settlement (operational -> agent, reserve -> cold vault, tip -> keeper).
     pub fn trigger_keeper_rebalance(
         env: Env,
         keeper: Address,
         agent: Address,
-    ) -> AgentVaultStats {
+    ) -> Result<AgentVaultStats, VaultError> {
         keeper.require_auth();
 
-        let key = DataKey::Vault(agent.clone());
-        let mut stats: AgentVaultStats = match env.storage().instance().get(&key) {
-            Some(s) => s,
-            None => panic!("Agent vault not found"),
-        };
+        let token_addr: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Token)
+            .ok_or(VaultError::NotInitialized)?;
+        let cold_vault: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::ColdReserveVault)
+            .ok_or(VaultError::NotInitialized)?;
+
+        let mut stats: AgentVaultStats = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Vault(agent.clone()))
+            .ok_or(VaultError::VaultNotFound)?;
 
         if !stats.is_active {
-            panic!("Agent vault is deactivated");
+            return Err(VaultError::VaultDeactivated);
         }
 
         let min_threshold: i128 = env
@@ -125,9 +192,8 @@ impl AgentVaultKeeperContract {
             .instance()
             .get(&DataKey::MinRebalanceThreshold)
             .unwrap_or(1_000_000);
-
         if stats.pending_revenue < min_threshold {
-            panic!("Pending revenue below rebalance threshold");
+            return Err(VaultError::BelowRebalanceThreshold);
         }
 
         let keeper_fee_bps: u32 = env
@@ -142,15 +208,17 @@ impl AgentVaultKeeperContract {
             .unwrap_or(2000);
 
         let pending = stats.pending_revenue;
-        let keeper_fee = (pending * (keeper_fee_bps as i128)) / 10000;
-        let cold_reserve = (pending * (reserve_bps as i128)) / 10000;
+        let keeper_fee = (pending * (keeper_fee_bps as i128)) / 10_000;
+        let cold_reserve = (pending * (reserve_bps as i128)) / 10_000;
         let operational_allowance = pending - keeper_fee - cold_reserve;
 
         stats.pending_revenue = 0;
         stats.total_swept_allowance += operational_allowance;
         stats.total_cold_reserve += cold_reserve;
         stats.last_rebalance_timestamp = env.ledger().timestamp();
-        env.storage().instance().set(&key, &stats);
+        env.storage()
+            .persistent()
+            .set(&DataKey::Vault(agent.clone()), &stats);
 
         let total_fees: i128 = env
             .storage()
@@ -162,46 +230,62 @@ impl AgentVaultKeeperContract {
             &(total_fees + keeper_fee),
         );
 
-        env.events().publish(
-            (symbol_short!("rebalance"), agent),
-            (keeper, operational_allowance, cold_reserve, keeper_fee),
-        );
+        let token_client = token::Client::new(&env, &token_addr);
+        let vault_addr = env.current_contract_address();
+        if operational_allowance > 0 {
+            token_client.transfer(&vault_addr, &agent, &operational_allowance);
+        }
+        if cold_reserve > 0 {
+            token_client.transfer(&vault_addr, &cold_vault, &cold_reserve);
+        }
+        if keeper_fee > 0 {
+            token_client.transfer(&vault_addr, &keeper, &keeper_fee);
+        }
 
-        stats
+        VaultRebalanceEvent {
+            agent,
+            keeper,
+            operational_allowance,
+            cold_reserve,
+            keeper_fee,
+        }
+        .publish(&env);
+
+        Ok(stats)
     }
 
-    /// Admin emergency circuit breaker: toggle agent vault active status
-    pub fn set_active_status(env: Env, admin: Address, agent: Address, active: bool) {
+    pub fn set_active_status(
+        env: Env,
+        admin: Address,
+        agent: Address,
+        active: bool,
+    ) -> Result<(), VaultError> {
         admin.require_auth();
         let stored_admin: Address = env
             .storage()
             .instance()
             .get(&DataKey::Admin)
-            .expect("Not initialized");
+            .ok_or(VaultError::NotInitialized)?;
         if admin != stored_admin {
-            panic!("Unauthorized admin");
+            return Err(VaultError::UnauthorizedAdmin);
         }
 
-        let key = DataKey::Vault(agent.clone());
-        if let Some(mut stats) = env.storage().instance().get::<DataKey, AgentVaultStats>(&key) {
-            stats.is_active = active;
-            env.storage().instance().set(&key, &stats);
-            env.events().publish(
-                (symbol_short!("status"), agent),
-                active,
-            );
-        } else {
-            panic!("Agent vault not found");
-        }
+        let mut stats: AgentVaultStats = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Vault(agent.clone()))
+            .ok_or(VaultError::VaultNotFound)?;
+        stats.is_active = active;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Vault(agent), &stats);
+        Ok(())
     }
 
-    /// Retrieve stats for an agent vault
     pub fn get_vault_stats(env: Env, agent: Address) -> Option<AgentVaultStats> {
-        let key = DataKey::Vault(agent);
-        env.storage().instance().get(&key)
+        env.storage().persistent().get(&DataKey::Vault(agent))
     }
 
-    /// Retrieve global metrics
     pub fn get_global_metrics(env: Env) -> (i128, i128) {
         let total_revenue: i128 = env
             .storage()
@@ -216,6 +300,3 @@ impl AgentVaultKeeperContract {
         (total_revenue, total_fees)
     }
 }
-
-#[cfg(test)]
-mod test;
