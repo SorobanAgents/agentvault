@@ -25,6 +25,9 @@ jobs:
       - name: Build TypeScript
         run: npm run build
 
+      - name: Run Unit Tests
+        run: npm test
+
   verify-soroban-contract:
     runs-on: ubuntu-latest
 
