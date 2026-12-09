@@ -9,7 +9,8 @@
   },
   "scripts": {
     "build": "tsc",
-    "start": "node dist/cli/agentvault-cli.js"
+    "start": "node dist/cli/agentvault-cli.js",
+    "test": "node --test test/keeper-cron.test.js"
   },
   "repository": {
     "type": "git",
